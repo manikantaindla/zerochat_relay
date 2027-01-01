@@ -61,6 +61,11 @@ jobs:
         working-directory: ${{ steps.find-app.outputs.dir }}
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android
+          if [ ! -f "capacitor.config.json" ]; then
+            WEB_DIR="www"
+            [ -d "www" ] || WEB_DIR="."
+            npx cap init "ZEROCHAT" "com.zerochat.app" --web-dir "$WEB_DIR"
+          fi
           if [ ! -d "android" ]; then
             npx cap add android
           fi
