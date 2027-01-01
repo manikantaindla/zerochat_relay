@@ -60,6 +60,7 @@ jobs:
       - name: Add Android platform (if missing)
         working-directory: ${{ steps.find-app.outputs.dir }}
         run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/android
           if [ ! -d "android" ]; then
             npx cap add android
           fi
