@@ -28,16 +28,19 @@ jobs:
           echo "Found package.json in: $APP_DIR"
           echo "dir=$APP_DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Inject Render Relay URL into network.js
+      - name: Inject Render Relay URL (or inspect JS files)
         working-directory: ${{ steps.find-app.outputs.dir }}
         run: |
+          echo "=== JS files found ==="
+          find . -name "*.js" -not -path '*/node_modules/*'
           NET_FILE=$(find . -name "network.js" | head -n 1)
-          if [ -z "$NET_FILE" ]; then
-            echo "ERROR: network.js not found!"
-            exit 1
+          if [ -n "$NET_FILE" ]; then
+            sed -i 's|export const SIGNALING_URL = ".*";|export const SIGNALING_URL = "wss://zerochat-relay.onrender.com";|' "$NET_FILE"
+            echo "Updated:"
+            grep "SIGNALING_URL" "$NET_FILE"
+          else
+            echo "WARNING: network.js not found — this zip is likely v1/v2 instead of v3."
           fi
-          sed -i 's|export const SIGNALING_URL = ".*";|export const SIGNALING_URL = "wss://zerochat-relay.onrender.com";|' "$NET_FILE"
-          grep "SIGNALING_URL" "$NET_FILE"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
