@@ -3,10 +3,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 8080;
 
-// Active sockets: Map<zeroChatId, WebSocket>
 const clients = new Map();
-// Temporary in-memory offline queue: Map<zeroChatId, Array<string>>
-// Holds ONLY E2E-encrypted ciphertext until the recipient reconnects.
 const pending = new Map();
 const MAX_PENDING_PER_USER = 200;
 
@@ -31,14 +28,12 @@ wss.on("connection", (ws, req) => {
     return;
   }
 
-  // Replace stale socket if reconnecting
   const existing = clients.get(id);
   if (existing && existing.readyState === 1) {
     existing.close(1000, "Replaced by new connection");
   }
   clients.set(id, ws);
 
-  // Flush any encrypted messages queued while this user was offline
   const queued = pending.get(id);
   if (queued && queued.length > 0) {
     for (const raw of queued) {
@@ -85,4 +80,3 @@ wss.on("connection", (ws, req) => {
 server.listen(PORT, () => {
   console.log(`ZEROCHAT blind relay listening on port ${PORT}`);
 });
-```[cite: 49]
