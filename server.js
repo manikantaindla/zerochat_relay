@@ -1,142 +1,76 @@
-const http = require("http");
-const { WebSocketServer } = require("ws");
+// ZEROCHAT relay: forwards sealed envelopes between connected phones.
+// It stores nothing, logs nothing and cannot read messages.
+// It does see IP addresses, who sends to whom, when and how much.
+import { createServer } from 'node:http';
+import { createHash, randomBytes } from 'node:crypto';
+import { WebSocketServer } from 'ws';
+import nacl from 'tweetnacl';
 
-const PORT = process.env.PORT || 8080;
+export function startRelay(port) {
+  const online = new Map();
+  // Username directory, in memory only: public keys and names, no messages.
+  // A restart empties it; each app registers again when it reconnects.
+  const names = new Map(); // username -> { id, card }
+  const http = createServer((req, res) => res.end('ZEROCHAT relay is running\n'));
+  const wss = new WebSocketServer({ server: http, maxPayload: 64 * 1024 });
+  const send = (ws, value) => ws.readyState === 1 && ws.send(JSON.stringify(value));
 
-const clients = new Map();       // id -> WebSocket
-const directory = new Map();     // usernameLower -> { username, displayName, id, pubSign, pubEnc, lastSeen }
-const pending = new Map();       // id -> Array<string>
-const MAX_PENDING_PER_USER = 200;
-
-const server = http.createServer((req, res) => {
-  if (req.url === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, online: clients.size, users: directory.size }));
-    return;
-  }
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("ZEROCHAT v4 blind relay is running.");
-});
-
-const wss = new WebSocketServer({ server });
-
-function broadcastPresence(id, online) {
-  const payload = JSON.stringify({
-    type: "ZC_PRESENCE",
-    id,
-    online,
-    ts: Date.now()
+  wss.on('connection', (ws) => {
+    const challenge = randomBytes(32).toString('base64');
+    let id = null, count = 0, windowStart = Date.now();
+    const timer = setTimeout(() => !id && ws.close(), 10000);
+    ws.isAlive = true;
+    ws.on('pong', () => { ws.isAlive = true; });
+    ws.on('error', () => {});
+    send(ws, { t: 'challenge', c: challenge });
+    ws.on('message', (raw) => {
+      if (Date.now() - windowStart > 10000) { count = 0; windowStart = Date.now(); }
+      if (++count > 300) return ws.close();
+      try {
+        const m = JSON.parse(raw);
+        if (m.t === 'auth' && !id) {
+          const sk = Buffer.from(m.sk, 'base64'), bk = Buffer.from(m.bk, 'base64');
+          const ok = sk.length === 32 && bk.length === 32 && nacl.sign.detached.verify(
+            Buffer.from('zerochat-auth:' + challenge), Buffer.from(m.sig, 'base64'), sk);
+          if (!ok) return ws.close();
+          id = createHash('sha256').update(sk).update(bk).digest('hex').toUpperCase();
+          online.get(id)?.close();
+          online.set(id, ws);
+          send(ws, { t: 'ready' });
+        } else if (m.t === 'register' && id) {
+          const { n, sk, bk, r, s } = m.card;
+          const owner = createHash('sha256').update(Buffer.from(sk, 'base64')).update(Buffer.from(bk, 'base64')).digest('hex').toUpperCase();
+          const ok = owner === id && /^[a-z0-9_.]{3,20}$/.test(n) && r === '' && nacl.sign.detached.verify(
+            Buffer.from(JSON.stringify(['zerochat-card-v2', n, sk, bk, r])), Buffer.from(s, 'base64'), Buffer.from(sk, 'base64'));
+          const holder = names.get(n);
+          if (!ok || (holder && holder.id !== id) || (!holder && names.size >= 10000)) return send(ws, { t: 'name', ok: false });
+          for (const [name, entry] of names) if (entry.id === id) names.delete(name);
+          names.set(n, { id, card: { n, sk, bk, r, s } });
+          send(ws, { t: 'name', ok: true });
+        } else if (m.t === 'search' && id && typeof m.q === 'string') {
+          const q = m.q.toLowerCase();
+          const list = q.length < 3 ? [] : [...names].filter(([name, e]) => e.id !== id && name.startsWith(q))
+            .sort((a, b) => a[0].length - b[0].length).slice(0, 10)
+            .map(([, e]) => ({ card: e.card, online: online.has(e.id) }));
+          send(ws, { t: 'results', q: m.q, list });
+        } else if (m.t === 'send' && id && typeof m.to === 'string' && typeof m.box === 'object') {
+          const peer = online.get(m.to);
+          if (peer) send(peer, { t: 'msg', from: id, box: m.box });
+          else send(ws, { t: 'offline', to: m.to });
+        }
+      } catch { ws.close(); }
+    });
+    ws.on('close', () => { clearTimeout(timer); if (online.get(id) === ws) online.delete(id); });
   });
-  for (const [, socket] of clients.entries()) {
-    if (socket.readyState === 1) socket.send(payload);
-  }
+
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (!ws.isAlive) ws.terminate();
+      else { ws.isAlive = false; ws.ping(); }
+    }
+  }, 25000);
+  http.listen(port);
+  return { http, close: () => { clearInterval(heartbeat); for (const ws of wss.clients) ws.terminate(); http.close(); } };
 }
 
-wss.on("connection", (ws, req) => {
-  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-  const id = (url.searchParams.get("id") || "").trim().toUpperCase();
-
-  if (!id || !id.startsWith("ZC-")) {
-    ws.close(1008, "Invalid ZEROCHAT ID");
-    return;
-  }
-
-  const existing = clients.get(id);
-  if (existing && existing.readyState === 1) {
-    existing.close(1000, "Replaced by new connection");
-  }
-  clients.set(id, ws);
-  broadcastPresence(id, true);
-
-  // Flush queued encrypted packets
-  const queued = pending.get(id);
-  if (queued && queued.length > 0) {
-    for (const raw of queued) {
-      if (ws.readyState === 1) ws.send(raw);
-    }
-    pending.delete(id);
-  }
-
-  ws.on("message", (data) => {
-    const raw = data.toString();
-    let pkt;
-    try {
-      pkt = JSON.parse(raw);
-    } catch {
-      return;
-    }
-
-    // 1. Register public profile for @username search (public keys only, never private keys)
-    if (pkt.type === "ZC_REGISTER" && pkt.username && pkt.id) {
-      const key = pkt.username.replace(/^@/, "").trim().toLowerCase();
-      directory.set(key, {
-        username: key,
-        displayName: pkt.displayName || key,
-        id: pkt.id.trim().toUpperCase(),
-        pubSign: pkt.pubSign,
-        pubEnc: pkt.pubEnc,
-        lastSeen: Date.now()
-      });
-      return;
-    }
-
-    // 2. Lookup user by @username
-    if (pkt.type === "ZC_SEARCH" && pkt.query) {
-      const q = pkt.query.replace(/^@/, "").trim().toLowerCase();
-      const matches = [];
-      for (const [k, user] of directory.entries()) {
-        if (k.includes(q) && user.id !== id) {
-          matches.push({
-            ...user,
-            online: clients.has(user.id)
-          });
-        }
-      }
-      ws.send(JSON.stringify({ type: "ZC_SEARCH_RESULT", query: q, results: matches }));
-      return;
-    }
-
-    // 3. Query presence for a list of peer IDs
-    if (pkt.type === "ZC_PRESENCE_QUERY" && Array.isArray(pkt.ids)) {
-      const statuses = {};
-      for (const peerId of pkt.ids) {
-        const up = String(peerId).toUpperCase();
-        statuses[up] = clients.has(up);
-      }
-      ws.send(JSON.stringify({ type: "ZC_PRESENCE_BATCH", statuses, ts: Date.now() }));
-      return;
-    }
-
-    // 4. Route all encrypted packets (ZC_MSG, ZC_ACK, ZC_READ, ZC_REQ, ZC_ACCEPT)
-    const to = (pkt.to || "").trim().toUpperCase();
-    if (!to) return;
-
-    const target = clients.get(to);
-    if (target && target.readyState === 1) {
-      target.send(raw);
-    } else {
-      const list = pending.get(to) || [];
-      if (list.length >= MAX_PENDING_PER_USER) list.shift();
-      list.push(raw);
-      pending.set(to, list);
-    }
-  });
-
-  ws.on("close", () => {
-    if (clients.get(id) === ws) {
-      clients.delete(id);
-      broadcastPresence(id, false);
-    }
-  });
-
-  ws.on("error", () => {
-    if (clients.get(id) === ws) {
-      clients.delete(id);
-      broadcastPresence(id, false);
-    }
-  });
-});
-
-server.listen(PORT, () => {
-  console.log(`ZEROCHAT v4 blind relay listening on port ${PORT}`);
-});
+if (process.argv[1]?.endsWith('server.js')) startRelay(process.env.PORT || 8787);
