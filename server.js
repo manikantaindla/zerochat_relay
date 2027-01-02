@@ -47,10 +47,16 @@ export function startRelay(port) {
           for (const [name, entry] of names) if (entry.id === id) names.delete(name);
           names.set(n, { id, card: { n, sk, bk, r, s } });
           send(ws, { t: 'name', ok: true });
+        } else if (m.t === 'unregister' && id) {
+          for (const [name, entry] of names) {
+            if (entry.id === id) names.delete(name);
+          }
+          send(ws, { t: 'unregistered', ok: true });
         } else if (m.t === 'search' && id && typeof m.q === 'string') {
-          const q = m.q.toLowerCase();
-          const list = q.length < 3 ? [] : [...names].filter(([name, e]) => e.id !== id && name.startsWith(q))
-            .sort((a, b) => a[0].length - b[0].length).slice(0, 10)
+          const q = m.q.trim().replace(/^@/, '').toLowerCase();
+          const list = q.length < 3 ? [] : [...names].filter(([name, e]) => e.id !== id && name.includes(q))
+            .sort((a, b) => (a[0].startsWith(q) ? 0 : 1) - (b[0].startsWith(q) ? 0 : 1) || a[0].length - b[0].length)
+            .slice(0, 10)
             .map(([, e]) => ({ card: e.card, online: online.has(e.id) }));
           send(ws, { t: 'results', q: m.q, list });
         } else if (m.t === 'send' && id && typeof m.to === 'string' && typeof m.box === 'object') {
